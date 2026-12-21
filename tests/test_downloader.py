@@ -1,171 +1,91 @@
-"""
-Unit tests for skpodcasty podcast downloader.
-Run with: python -m pytest tests/
-"""
+"""Pytest testy pre hlavný download engine (src.downloader)."""
 
-import unittest
-from unittest.mock import Mock, patch, MagicMock
-import sys
-import os
+from unittest.mock import Mock
 
-# Add parent directory to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from skpodcasty import (
-    validate_url,
-    construct_page_url,
-    extract_episode_links,
-    check_disk_space
-)
-from config import VALID_DOMAIN, EPISODE_PATH_MARKER
+from src.config import CFG
+from src.downloader import PodcastDownloaderEngine
+from src.logging_setup import detach_file_logging
+from src.models import Episode, ScrapeStrategy
 
 
-class TestURLValidation(unittest.TestCase):
-    """Test URL validation functionality."""
-    
-    @patch('skpodcasty.messagebox')
-    def test_empty_url(self, mock_messagebox):
-        """Test that empty URLs are rejected."""
-        self.assertFalse(validate_url(""))
-        self.assertFalse(validate_url("   "))
-        mock_messagebox.showerror.assert_called()
-    
-    @patch('skpodcasty.messagebox')
-    def test_invalid_domain(self, mock_messagebox):
-        """Test that non-skpodcasty.sk URLs are rejected."""
-        self.assertFalse(validate_url("https://google.com"))
-        self.assertFalse(validate_url("https://podcast.sk"))
-        mock_messagebox.showerror.assert_called()
-    
-    @patch('skpodcasty.requests.head')
-    @patch('skpodcasty.messagebox')
-    def test_valid_url(self, mock_messagebox, mock_head):
-        """Test that valid skpodcasty.sk URLs are accepted."""
-        # Mock successful HTTP response
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_head.return_value = mock_response
-        
-        self.assertTrue(validate_url("https://skpodcasty.sk/podcasty/test"))
-        self.assertTrue(validate_url("http://skpodcasty.sk/podcasty/another-test"))
-        mock_messagebox.showerror.assert_not_called()
+def test_engine_downloads_and_skips_existing(work_dir, monkeypatch) -> None:
+    episodes = [
+        Episode(
+            title="Druhá epizóda",
+            slug="druha-epizoda",
+            audio_url="https://cdn.example.com/ep2.mp3",
+            mime_type="audio/mpeg",
+        ),
+        Episode(
+            title="Prvá epizóda",
+            slug="prva-epizoda",
+            audio_url="https://cdn.example.com/ep1.mp3",
+            mime_type="audio/mpeg",
+        ),
+    ]
+
+    # Predvytvoríme prvú epizódu (counter=1), aby sa overilo preskočenie existujúceho súboru
+    podcast_dir = work_dir / "test-podcast"
+    podcast_dir.mkdir()
+    existing_file = podcast_dir / "test-podcast_001_prva-epizoda.mp3"
+    existing_file.write_bytes(b"already-here")
+
+    engine = PodcastDownloaderEngine()
+    monkeypatch.setattr(engine.rss_handler, "parse_rss_url", lambda _: ("Test Podcast", episodes))
+    monkeypatch.setattr(engine.client, "sleep_interruptible", lambda _: None)
+
+    fake_audio_resp = Mock()
+    fake_audio_resp.headers = {"Content-Type": "audio/mpeg", "Content-Length": "10"}
+    fake_audio_resp.iter_content = lambda chunk_size: [b"0123456789"]
+    fake_audio_resp.close = lambda: None
+    monkeypatch.setattr(engine.client, "get", lambda *a, **kw: fake_audio_resp)
+
+    summary = engine.run(
+        input_url="https://example.com/test-podcast/rss",
+        output_base_dir=str(work_dir),
+        strategy=ScrapeStrategy.RSS_DIRECT,
+        overwrite_existing=False,
+        keep_metadata_files=True,
+    )
+    detach_file_logging()
+
+    assert summary.total == 2
+    assert summary.successful == 1
+    assert summary.skipped == 1
+    assert summary.failed == 0
+    assert (podcast_dir / "test-podcast_002_druha-epizoda.mp3").read_bytes() == b"0123456789"
+    assert existing_file.read_bytes() == b"already-here"
+    assert (podcast_dir / CFG.EPISODE_LIST_FILENAME).is_file()
 
 
-class TestURLConstruction(unittest.TestCase):
-    """Test URL construction helper."""
-    
-    def test_first_page(self):
-        """Test that page 1 returns base URL."""
-        base = "https://skpodcasty.sk/podcasty/test"
-        result = construct_page_url(base, 1)
-        self.assertEqual(result, base)
-    
-    def test_other_pages(self):
-        """Test that pages > 1 get /epage/ suffix."""
-        base = "https://skpodcasty.sk/podcasty/test"
-        
-        result2 = construct_page_url(base, 2)
-        self.assertEqual(result2, f"{base}/epage/2/")
-        
-        result10 = construct_page_url(base, 10)
-        self.assertEqual(result10, f"{base}/epage/10/")
+def test_engine_cleanup_removes_metadata(work_dir, monkeypatch) -> None:
+    episodes = [
+        Episode(
+            title="Ep 1",
+            slug="ep-1",
+            audio_url="https://cdn.example.com/ep1.mp3",
+            mime_type="audio/mpeg",
+        )
+    ]
 
+    engine = PodcastDownloaderEngine()
+    monkeypatch.setattr(engine.rss_handler, "parse_rss_url", lambda _: ("Clean Podcast", episodes))
+    monkeypatch.setattr(engine.client, "sleep_interruptible", lambda _: None)
 
-class TestEpisodeLinkExtraction(unittest.TestCase):
-    """Test episode link extraction from HTML."""
-    
-    def test_extract_episode_links(self):
-        """Test extracting episode links from BeautifulSoup object."""
-        from bs4 import BeautifulSoup
-        
-        html = """
-        <html>
-            <body>
-                <a href="https://skpodcasty.sk/podcasty/test/epizoda/episode-1">Episode 1</a>
-                <a href="https://skpodcasty.sk/podcasty/test/epizoda/episode-2">Episode 2</a>
-                <a href="https://skpodcasty.sk/podcasty/test">Not an episode</a>
-                <a href="https://google.com/epizoda/fake">External link</a>
-            </body>
-        </html>
-        """
-        
-        soup = BeautifulSoup(html, 'html.parser')
-        links = extract_episode_links(soup)
-        
-        # Note: The function extracts any link with '/epizoda/' in it (3 total)
-        # This includes the external link, which is fine - it will fail later in processing
-        self.assertEqual(len(links), 3)
-        self.assertIn("/epizoda/episode-1", links[0])
-        self.assertIn("/epizoda/episode-2", links[1])
-    
-    def test_no_episode_links(self):
-        """Test when no episode links are present."""
-        from bs4 import BeautifulSoup
-        
-        html = "<html><body><a href='https://google.com'>Link</a></body></html>"
-        soup = BeautifulSoup(html, 'html.parser')
-        links = extract_episode_links(soup)
-        
-        self.assertEqual(len(links), 0)
+    fake_audio_resp = Mock()
+    fake_audio_resp.headers = {"Content-Type": "audio/mpeg", "Content-Length": "4"}
+    fake_audio_resp.iter_content = lambda chunk_size: [b"data"]
+    fake_audio_resp.close = lambda: None
+    monkeypatch.setattr(engine.client, "get", lambda *a, **kw: fake_audio_resp)
 
+    summary = engine.run(
+        input_url="https://example.com/clean-podcast/rss",
+        output_base_dir=str(work_dir),
+        strategy=ScrapeStrategy.RSS_DIRECT,
+        keep_metadata_files=False,
+    )
 
-class TestDiskSpaceCheck(unittest.TestCase):
-    """Test disk space checking."""
-    
-    @patch('skpodcasty.shutil.disk_usage')
-    def test_sufficient_space(self, mock_disk_usage):
-        """Test when there's enough disk space."""
-        # Mock 500 MB free
-        mock_stat = Mock()
-        mock_stat.free = 500 * 1024 * 1024
-        mock_disk_usage.return_value = mock_stat
-        
-        result = check_disk_space("/some/path", min_space_mb=100)
-        self.assertTrue(result)
-    
-    @patch('skpodcasty.shutil.disk_usage')
-    def test_insufficient_space(self, mock_disk_usage):
-        """Test when disk space is low."""
-        # Mock 50 MB free
-        mock_stat = Mock()
-        mock_stat.free = 50 * 1024 * 1024
-        mock_disk_usage.return_value = mock_stat
-        
-        result = check_disk_space("/some/path", min_space_mb=100)
-        self.assertFalse(result)
-    
-    @patch('skpodcasty.shutil.disk_usage')
-    def test_disk_check_error(self, mock_disk_usage):
-        """Test error handling when disk check fails."""
-        mock_disk_usage.side_effect = Exception("Disk error")
-        
-        # Should return True (continue) if we can't check
-        result = check_disk_space("/some/path")
-        self.assertTrue(result)
-
-
-class TestFileNaming(unittest.TestCase):
-    """Test file naming logic."""
-    
-    def test_filename_format(self):
-        """Test that filenames are formatted correctly with leading zeros."""
-        podcast_name = "test-podcast"
-        total_episodes = 150
-        total_digits = len(str(total_episodes))  # 3 digits
-        
-        # Test different counter values
-        counter1 = 1
-        counter1_str = str(counter1).zfill(total_digits)
-        self.assertEqual(counter1_str, "001")
-        
-        counter42 = 42
-        counter42_str = str(counter42).zfill(total_digits)
-        self.assertEqual(counter42_str, "042")
-        
-        counter150 = 150
-        counter150_str = str(counter150).zfill(total_digits)
-        self.assertEqual(counter150_str, "150")
-
-
-if __name__ == '__main__':
-    unittest.main()
+    podcast_dir = work_dir / "clean-podcast"
+    assert summary.successful == 1
+    assert not (podcast_dir / CFG.EPISODE_LIST_FILENAME).exists()
+    assert not (podcast_dir / CFG.LOG_FILENAME).exists()

@@ -21,7 +21,17 @@ dist/
 htmlcov/
 
 # Project specific
-Releases/
+*.mp3
+*.m4a
+*.ogg
+*.wav
+*.aac
+*.opus
+*.tmp
+downloader.log
+episodes.txt
+debug_page.html
+cloudflare_block.html
 
 # Virtual Environment
 venv/
